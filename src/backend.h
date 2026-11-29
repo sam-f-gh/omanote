@@ -8,7 +8,7 @@
 #include "filepicker.h"
 
 // The session: which document is open, the chosen tools, and the open/save
-// flows (Save As on first save of new or foreign files, overwrite after).
+// flows (Save As for an untitled note, in place for anything with a file).
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(Document *document READ document NOTIFY documentChanged)
