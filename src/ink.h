@@ -9,6 +9,7 @@
 #include <QVector>
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 class QPainter;
 
@@ -30,9 +31,11 @@ public:
     PathCache &operator=(const PathCache &) { store(nullptr); return *this; }
     std::shared_ptr<const QPainterPath> load() const { return m_value.load(); }
     void store(std::shared_ptr<const QPainterPath> p) const { m_value.store(std::move(p)); }
+    std::mutex &drawMutex() const { return m_draw; }
 
 private:
     mutable std::atomic<std::shared_ptr<const QPainterPath>> m_value;
+    mutable std::mutex m_draw;
 };
 
 struct Stroke {
@@ -50,6 +53,8 @@ struct Stroke {
     // every stroke in the document and mustn't pin all their outlines.
     std::shared_ptr<const QPainterPath> path(bool cache = true) const;
     bool hasCachedPath() const { return bool(m_path.load()); }
+    // Held while painting the cached outline (see Ink::paint).
+    std::mutex &drawMutex() const { return m_path.drawMutex(); }
     void releasePath() const;
     // Covers the outline; cheap (from samples), so hit tests and tile
     // culling never need the path. Precomputed by finalize().

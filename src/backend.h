@@ -81,6 +81,8 @@ private:
     bool m_busy = false;
     bool m_awaitingSave = false;
     bool m_saving = false;
+    QString m_savePath;   // Where the running save writes.
+    QString m_queuedSave; // A save asked for while one ran.
     int m_openTicket = 0;
     QSettings m_settings;
     int m_tool = 0;

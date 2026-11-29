@@ -171,9 +171,12 @@ std::optional<QImage> TileRenderer::cachedBackground(const BgKey &key) {
     return *it;
 }
 
-void TileRenderer::storeBackground(const BgKey &key, const QImage &image) {
+void TileRenderer::storeBackground(const BgKey &key, const QImage &image, int generation) {
     QMutexLocker lock(&m_bgMutex);
-    if (m_bg.contains(key))
+    // The key has no notion of which PDF it came from: a tile finished after
+    // setPdf() (which bumps the generation, then clears) would otherwise land
+    // in the new PDF's cache.
+    if (generation != m_generation || m_bg.contains(key))
         return;
     m_bg.insert(key, image);
     m_bgOrder.append(key);
@@ -221,7 +224,7 @@ void TileRenderer::run(Worker *worker) {
             worker->docGeneration = generation;
         }
         bool blank = false;
-        const QImage image = render(*worker, job, blank);
+        const QImage image = render(*worker, job, generation, blank);
         {
             QMutexLocker lock(&m_mutex);
             worker->busy = false;
@@ -231,7 +234,7 @@ void TileRenderer::run(Worker *worker) {
     }
 }
 
-QImage TileRenderer::render(Worker &worker, const Job &job, bool &blank) {
+QImage TileRenderer::render(Worker &worker, const Job &job, int generation, bool &blank) {
     const QRect px = tilePixels(job.pageSize, job.scale, job.tx, job.ty);
     if (px.isEmpty())
         return {};
@@ -244,7 +247,7 @@ QImage TileRenderer::render(Worker &worker, const Job &job, bool &blank) {
             std::unique_ptr<Poppler::Page> page = worker.doc->page(job.source);
             if (!page)
                 return {};
-            struct Context { TileRenderer *self; const Job *job; int generation; } ctx{this, &job, m_generation};
+            struct Context { TileRenderer *self; const Job *job; int generation; } ctx{this, &job, generation};
             auto abort = [](const QVariant &payload) {
                 auto *c = reinterpret_cast<Context *>(payload.value<quintptr>());
                 return c->generation != c->self->m_generation || !c->self->wanted(*c->job);
@@ -259,7 +262,7 @@ QImage TileRenderer::render(Worker &worker, const Job &job, bool &blank) {
             // sheet under the tiles already shows that, so keep no pixels.
             if (isWhite(image))
                 image = QImage();
-            storeBackground(key, image);
+            storeBackground(key, image, generation);
         }
     }
     if (image.isNull()) {

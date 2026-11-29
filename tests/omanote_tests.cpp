@@ -16,7 +16,9 @@
 #include <qpdf/QPDFPageDocumentHelper.hh>
 #include <qpdf/QPDFWriter.hh>
 
+#include "backend.h"
 #include "document.h"
+#include "filepicker.h"
 #include "ink.h"
 #include "pdfstore.h"
 #include "theme.h"
@@ -80,6 +82,14 @@ void write(const QString &path, const QByteArray &contents) {
 }
 }
 
+// Answers Save As with a fixed path; tests never open real dialogs.
+class FakePicker : public FilePicker {
+public:
+    QString path;
+    void openPdf() override { emit cancelled(); }
+    void savePdf(const QString &) override { emit saved(path); }
+};
+
 class OmanoteTests : public QObject {
     Q_OBJECT
 
@@ -102,6 +112,18 @@ private slots:
             v.samples.append({float(i < 20 ? i * 2.5 : (40 - i) * 2.5), float(i < 20 ? i * 2.5 : 50 + (i - 20) * 0.05), .5f});
         for (int i = 0; i < v.samples.size(); ++i)
             QVERIFY(v.path()->contains(v.point(i)));
+    }
+
+    void pressureSwellStaysInOutline() {
+        // Samples so close that each circle swallows its neighbour's: the
+        // swell at the middle has no capsule body and must still be drawn.
+        Stroke s;
+        s.width = 5.0f;
+        s.samples = {{0, 0, 0.2f}, {0.5f, 0, 0.9f}, {1.0f, 0, 0.2f}, {20.0f, 0, 0.2f}};
+        const float r = s.radius(1);
+        QVERIFY(r > 3);
+        QVERIFY(s.path()->contains(QPointF(0.5, r * 0.9)));
+        QVERIFY(s.path()->contains(QPointF(0.5, -r * 0.9)));
     }
 
     void eraserHitsWholeStroke() {
@@ -437,6 +459,21 @@ private slots:
         QVERIFY(s->path()); // Rebuilt on demand.
     }
 
+    void undoneInkKeepsItsPaper() {
+        // Ink on sheet 2, undone, then the reader scrolls back up: the blank
+        // sheet must stay so redo has somewhere to put the stroke back.
+        std::unique_ptr<Document> doc(Document::createNote());
+        doc->addStroke(doc->page(0), line({10, 10}, {50, 50}));
+        const PagePtr second = doc->page(1);
+        doc->addStroke(second, line({10, 10}, {50, 50}));
+        doc->undo();
+        doc->trimPaperAfter(0);
+        QCOMPARE(doc->indexOf(second), 1);
+        doc->redo();
+        QVERIFY(doc->page(1)->hasInk());
+        QCOMPARE(doc->pageCount(), 3); // And fresh paper below it again.
+    }
+
     void historyIsBounded() {
         std::unique_ptr<Document> doc(Document::createNote());
         for (int i = 0; i < Document::MaxHistory + 20; ++i)
@@ -460,6 +497,75 @@ private slots:
         QVERIFY(!doc->needsSaveAs());
         std::unique_ptr<Document> back(Document::open(dir.path() + "/a.pdf", &error));
         QCOMPARE(back->page(0)->strokes.size(), 1);
+    }
+
+    void saveThatTrimsLeadingBlanksKeepsNewInkDirty() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.pdf";
+        std::unique_ptr<Document> doc(Document::createNote());
+        doc->insertPage(1);
+        doc->addStroke(doc->page(1), line({10, 10}, {50, 50})); // Sheet 1 stays blank.
+        const SaveJob job = doc->prepareSave();
+        QCOMPARE(job.leadingBlanks.size(), 1);
+        doc->addStroke(doc->page(1), line({60, 60}, {90, 90})); // Drawn while saving.
+        QVERIFY(Document::writeJob(job, path, nullptr));
+        doc->finishSave(job, path);
+        QCOMPARE(doc->pageCount(), 2); // The leading blank is gone...
+        QVERIFY(doc->dirty());         // ...but the new stroke isn't in the file.
+    }
+
+    void saveKeepsDirtyWhenHistoryLandsOnTheSameIndex() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.pdf";
+        // Full history: a new step drops the oldest, so the index stays put.
+        std::unique_ptr<Document> full(Document::createNote());
+        for (int i = 0; i < Document::MaxHistory + 1; ++i)
+            full->addStroke(full->page(0), line({10, 10 + i * 0.1}, {50, 50}));
+        SaveJob job = full->prepareSave();
+        full->addStroke(full->page(0), line({60, 60}, {90, 90}));
+        QVERIFY(Document::writeJob(job, path, nullptr));
+        full->finishSave(job, path);
+        QVERIFY(full->dirty());
+        // Undo then a different stroke: same index, different ink.
+        std::unique_ptr<Document> doc(Document::createNote());
+        doc->addStroke(doc->page(0), line({10, 10}, {50, 50}));
+        job = doc->prepareSave();
+        doc->undo();
+        doc->addStroke(doc->page(0), line({60, 60}, {90, 90}));
+        QVERIFY(Document::writeJob(job, path, nullptr));
+        doc->finishSave(job, path);
+        QVERIFY(doc->dirty());
+        // Nothing done meanwhile: clean.
+        job = doc->prepareSave();
+        QVERIFY(Document::writeJob(job, path, nullptr));
+        doc->finishSave(job, path);
+        QVERIFY(!doc->dirty());
+    }
+
+    void saveAskedForMidSaveRunsBeforeSaved() {
+        // Save in the close prompt while a save runs: the prompt's follow-up
+        // (closing, quitting) must wait for a file with the newest ink.
+        QTemporaryDir dir;
+        FakePicker picker;
+        picker.path = dir.path() + "/a.pdf";
+        Backend backend(&picker);
+        backend.newNote();
+        Document *doc = backend.document();
+        doc->addStroke(doc->page(0), line({10, 10}, {50, 50}));
+        QSignalSpy saved(&backend, &Backend::saved);
+        backend.save(); // Untitled: Save As, answered at once.
+        QVERIFY(backend.busy());
+        doc->addStroke(doc->page(0), line({60, 60}, {90, 90}));
+        backend.save();
+        QTRY_COMPARE(saved.size(), 1);
+        QVERIFY(!backend.busy());
+        QVERIFY(!doc->dirty());
+        QString error;
+        std::unique_ptr<Document> back(Document::open(picker.path, &error));
+        QVERIFY2(back, qPrintable(error));
+        QCOMPARE(back->page(0)->strokes.size(), 2);
+        QTest::qWait(50);
+        QCOMPARE(saved.size(), 1);
     }
 
     void savingDoesNotPinOutlines() {

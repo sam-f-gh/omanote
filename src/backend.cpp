@@ -6,6 +6,7 @@
 #include <QUrl>
 #include <QtConcurrent>
 #include <algorithm>
+#include <utility>
 
 #include "pdfstore.h"
 
@@ -135,6 +136,10 @@ void Backend::openFile(const QString &pathOrUrl) {
 void Backend::save() {
     if (!m_doc)
         return;
+    if (m_saving) {
+        saveTo(m_savePath); // Queues behind the running save, same file.
+        return;
+    }
     if (m_doc->needsSaveAs()) {
         saveAs();
         return;
@@ -159,9 +164,18 @@ void Backend::saveAs() {
 // The PDF is built and written on a worker from a snapshot, so saving a
 // big notebook never stalls the pen; ink added meanwhile stays unsaved.
 bool Backend::saveTo(const QString &path) {
-    if (!m_doc || m_saving)
+    if (!m_doc)
         return false;
+    if (m_saving) {
+        // Asked again mid-save (say, Save in the close prompt after more
+        // ink): run once the current one is done, and only then report
+        // saved, so nothing acts on a file that misses the newest ink.
+        m_queuedSave = path;
+        setBusy(true);
+        return true;
+    }
     m_saving = true;
+    m_savePath = path;
     setBusy(true);
     const SaveJob job = m_doc->prepareSave();
     QPointer<Document> doc = m_doc;
@@ -170,9 +184,10 @@ bool Backend::saveTo(const QString &path) {
     connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher, job, path, doc] {
         watcher->deleteLater();
         m_saving = false;
-        setBusy(false);
+        const QString queued = std::exchange(m_queuedSave, QString());
         const Result r = watcher->result();
         if (!r.ok) {
+            setBusy(false);
             emit status(r.error);
             emit saveCancelled();
             return;
@@ -180,6 +195,9 @@ bool Backend::saveTo(const QString &path) {
         if (doc)
             doc->finishSave(job, path);
         emit titleChanged();
+        if (!queued.isEmpty() && doc && doc == m_doc && (doc->dirty() || queued != path) && saveTo(queued))
+            return; // saved() comes when the follow-up finishes.
+        setBusy(false);
         emit status(tr("Saved %1").arg(QFileInfo(path).fileName()));
         emit saved();
     });

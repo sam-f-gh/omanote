@@ -33,8 +33,7 @@ struct SaveJob {
     QList<PdfStore::PageData> pages;       // Copied on the GUI thread.
     QString origin;
     QList<PagePtr> leadingBlanks;          // Dropped from memory once saved.
-    int historyIndex = 0;
-    int generation = 0;
+    quint64 version = 0;                   // Document::m_version at the snapshot.
 };
 class Document : public QObject {
     Q_OBJECT
@@ -117,6 +116,7 @@ private:
     void run(std::unique_ptr<Command> command);
     void push(std::unique_ptr<Command> command);
     void ensureTrailingPage();
+    bool referenced(const PagePtr &page) const; // By undo history or an erase in progress.
 
     QList<PagePtr> m_pages;
     SourcePtr m_source;
@@ -127,5 +127,8 @@ private:
     int m_index = 0;
     int m_savedIndex = 0;
     std::unique_ptr<Command> m_pendingErase;
-    int m_generation = 0; // Bumped when history is rebased (trim).
+    // Bumped by every edit, undo and redo: a save marks the document clean
+    // only if nothing changed while it ran. History positions alone can't
+    // tell, since undo-then-draw or a full history land on the same index.
+    quint64 m_version = 0;
 };

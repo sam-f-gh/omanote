@@ -9,6 +9,8 @@ public:
     virtual ~Command() = default;
     virtual void redo(Document &doc) = 0;
     virtual void undo(Document &doc) = 0;
+    // Whether undoing or redoing this step touches the page.
+    virtual bool references(const PagePtr &page) const = 0;
 };
 
 namespace {
@@ -17,6 +19,7 @@ public:
     AddStroke(PagePtr p, StrokePtr s) : page(std::move(p)), stroke(std::move(s)) {}
     void redo(Document &doc) override { page->strokes.append(stroke); doc.touch(page, stroke->bounds()); }
     void undo(Document &doc) override { page->strokes.removeOne(stroke); doc.touch(page, stroke->bounds()); }
+    bool references(const PagePtr &p) const override { return p == page; }
     PagePtr page;
     StrokePtr stroke;
 };
@@ -33,6 +36,9 @@ public:
             doc.touch(it->page, it->stroke->bounds());
         }
     }
+    bool references(const PagePtr &p) const override {
+        return std::any_of(items.begin(), items.end(), [&](const Item &i) { return i.page == p; });
+    }
     std::vector<Item> items;
 };
 
@@ -41,6 +47,7 @@ public:
     ClearPage(PagePtr p) : page(std::move(p)), strokes(page->strokes) {}
     void redo(Document &doc) override { page->strokes.clear(); doc.touch(page, area()); }
     void undo(Document &doc) override { page->strokes = strokes; doc.touch(page, area()); }
+    bool references(const PagePtr &p) const override { return p == page; }
     QRectF area() const { return QRectF(QPointF(0, 0), page->size); }
     PagePtr page;
     QList<StrokePtr> strokes;
@@ -51,6 +58,7 @@ public:
     AddPage(PagePtr p, int i) : page(std::move(p)), index(i) {}
     void redo(Document &doc) override { doc.insertPageRaw(index, page); }
     void undo(Document &doc) override { doc.removePageRaw(page); }
+    bool references(const PagePtr &p) const override { return p == page; }
     PagePtr page;
     int index;
 };
@@ -130,8 +138,7 @@ SaveJob Document::prepareSave() const {
         job.pages.append({m_pages[i]->size, m_pages[i]->source, m_pages[i]->note, m_pages[i]->strokes});
     for (int i = 0; i < first; ++i)
         job.leadingBlanks.append(m_pages[i]);
-    job.historyIndex = m_index;
-    job.generation = m_generation;
+    job.version = m_version;
     return job;
 }
 
@@ -157,15 +164,18 @@ void Document::finishSave(const SaveJob &job, const QString &path) {
         if (!page->hasInk() && m_pages.size() > 1 && m_pages.removeOne(page))
             trimmed = true;
     }
+    // Anything done while the save ran isn't in the file, so the document
+    // stays dirty until the next save.
+    const bool unchanged = job.version == m_version && !m_pendingErase;
     if (trimmed) {
         m_history.clear();
         m_index = 0;
         m_pendingErase.reset();
-        ++m_generation;
-        m_savedIndex = 0;
+        ++m_version;
+        m_savedIndex = unchanged ? 0 : -1;
         emit pagesChanged();
-    } else if (job.generation == m_generation) {
-        m_savedIndex = job.historyIndex; // Ink added during the save stays dirty.
+    } else {
+        m_savedIndex = unchanged ? m_index : -1;
     }
     emit historyChanged();
 }
@@ -206,6 +216,7 @@ void Document::push(std::unique_ptr<Command> command) {
     }
     m_history.push_back(std::move(command));
     ++m_index;
+    ++m_version;
     // Bounded history: old steps (and the strokes they hold) let go.
     if (int(m_history.size()) > MaxHistory) {
         m_history.erase(m_history.begin());
@@ -238,6 +249,7 @@ void Document::eraseLive(const PagePtr &page, const StrokePtr &stroke) {
     if (index < 0)
         return;
     page->strokes.removeAt(index);
+    ++m_version;
     static_cast<EraseStrokes *>(m_pendingErase.get())->items.push_back({page, stroke, index});
     touch(page, stroke->bounds());
 }
@@ -268,10 +280,18 @@ void Document::appendPaper() {
     emit pagesChanged();
 }
 
+bool Document::referenced(const PagePtr &page) const {
+    if (m_pendingErase && m_pendingErase->references(page))
+        return true;
+    return std::any_of(m_history.begin(), m_history.end(),
+                       [&](const std::unique_ptr<Command> &c) { return c->references(page); });
+}
+
 bool Document::trimPaperAfter(int index) {
     bool trimmed = false;
+    // A blank sheet that undo or redo would write on again stays.
     while (m_pages.size() > 1 && m_pages.size() - 1 > std::max(0, index) && m_pages.last()->note &&
-           !m_pages.last()->hasInk()) {
+           !m_pages.last()->hasInk() && !referenced(m_pages.last())) {
         m_pages.removeLast();
         trimmed = true;
     }
@@ -285,13 +305,16 @@ void Document::undo() {
     if (!canUndo())
         return;
     m_history[--m_index]->undo(*this);
+    ++m_version;
     emit historyChanged();
 }
 
 void Document::redo() {
+    endErase();
     if (!canRedo())
         return;
     m_history[m_index++]->redo(*this);
+    ++m_version;
     ensureTrailingPage();
     emit historyChanged();
 }

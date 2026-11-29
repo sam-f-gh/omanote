@@ -78,10 +78,10 @@ private:
     };
 
     void run(Worker *worker);
-    QImage render(Worker &worker, const Job &job, bool &blank);
+    QImage render(Worker &worker, const Job &job, int generation, bool &blank);
     bool wanted(const Job &job);
     std::optional<QImage> cachedBackground(const BgKey &key);
-    void storeBackground(const BgKey &key, const QImage &image);
+    void storeBackground(const BgKey &key, const QImage &image, int generation);
     void clearBackgroundCache();
 
     QMutex m_mutex;

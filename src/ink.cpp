@@ -175,7 +175,11 @@ void paintOne(QPainter &painter, const Stroke &stroke) {
         painter.setCompositionMode(QPainter::CompositionMode_Multiply);
     }
     painter.setBrush(c);
-    painter.drawPath(*stroke.path());
+    const auto path = stroke.path();
+    // Qt builds a path's raster form lazily inside its shared data, so two
+    // render threads drawing the same outline at once would race on it.
+    std::lock_guard lock(stroke.drawMutex());
+    painter.drawPath(*path);
     painter.restore();
 }
 
@@ -268,6 +272,7 @@ QPainterPath outline(const Stroke &stroke) {
     // A joint needs its round cap only where the stroke turns noticeably or
     // ends; on gentle curves the capsules already meet within a hairline
     // (gap depth ≈ r·θ²/8), and skipping those circles keeps paths light.
+    QVector<bool> circled(nodes.size(), false);
     for (int i = 0; i < nodes.size(); ++i) {
         if (!nodes[i].joint)
             continue;
@@ -279,14 +284,25 @@ QPainterPath outline(const Stroke &stroke) {
                     QPointF::dotProduct(a, b) / (la * lb) < std::cos(0.3) ||
                     std::abs(nodes[i - 1].r - nodes[i + 1].r) > 0.5 * nodes[i].r;
         }
-        if (round)
+        if (round) {
             addCircle(path, nodes[i].pt, nodes[i].r);
+            circled[i] = true;
+        }
     }
     // Consecutive bodies meet at an angle wherever the spline bends, leaving
     // a thin wedge on the outside of the curve; a triangle per side closes it.
     Body previous;
     for (int i = 0; i + 1 < nodes.size(); ++i) {
         const Body body = addCapsuleBody(path, nodes[i], nodes[i + 1]);
+        if (!body.valid) {
+            // One circle holds the other, so the span is just the larger
+            // circle; a sharp pressure swell would vanish without it.
+            const int big = nodes[i].r >= nodes[i + 1].r ? i : i + 1;
+            if (!circled[big]) {
+                addCircle(path, nodes[big].pt, nodes[big].r);
+                circled[big] = true;
+            }
+        }
         if (previous.valid && body.valid) {
             addPolygon(path, {nodes[i].pt, previous.b1, body.a1});
             addPolygon(path, {nodes[i].pt, previous.b2, body.a2});
