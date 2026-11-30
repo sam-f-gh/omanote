@@ -19,15 +19,15 @@ Pill {
         else backend.penColor = c
     }
 
-    width: 52
-    height: column.implicitHeight + 12
+    width: row.implicitWidth + 12
+    height: 52
 
-    ColumnLayout {
-        id: column
+    RowLayout {
+        id: row
         anchors.centerIn: parent
         spacing: 2
 
-        ColumnLayout {
+        RowLayout {
             visible: !shelf.eraser
             spacing: 2
 
@@ -36,7 +36,7 @@ Pill {
                 AbstractButton {
                     id: swatch
                     required property string modelData
-                    implicitWidth: 40; implicitHeight: 36
+                    implicitWidth: 36; implicitHeight: 40
                     focusPolicy: Qt.NoFocus
                     // Long-press or double-tap opens the full grid.
                     onPressAndHold: grid.openFor(swatch)
@@ -70,8 +70,8 @@ Pill {
                 color: shelf.current
                 border.width: 2
                 border.color: theme.accent
-                Layout.alignment: Qt.AlignHCenter
-                Layout.topMargin: 4; Layout.bottomMargin: 4
+                Layout.alignment: Qt.AlignVCenter
+                Layout.leftMargin: 4; Layout.rightMargin: 4
             }
 
             IconButton {
@@ -82,10 +82,10 @@ Pill {
             }
 
             Rectangle {
-                width: 24; height: 1
+                width: 1; height: 24
                 color: Qt.alpha(theme.foreground, 0.12)
-                Layout.alignment: Qt.AlignHCenter
-                Layout.topMargin: 4; Layout.bottomMargin: 4
+                Layout.alignment: Qt.AlignVCenter
+                Layout.leftMargin: 4; Layout.rightMargin: 4
             }
 
             Repeater {

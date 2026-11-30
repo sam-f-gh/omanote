@@ -7,11 +7,11 @@ Popup {
     signal picked(string color)
 
     function openFor(item) {
-        // Opens beside the vertical shelf, level with the button.
-        const p = item.mapToItem(parent, item.width + 14, -8)
-        x = p.x
-        y = p.y
+        // Opens below the horizontal shelf, centered on the button.
         open()
+        const p = item.mapToItem(parent, item.width / 2, item.height + 14)
+        x = p.x - width / 2
+        y = p.y
     }
 
     padding: 10

@@ -37,7 +37,7 @@ Item {
     }
 
     ToolShelf {
-        anchors { left: parent.left; top: top.bottom; margins: 12 }
+        anchors { horizontalCenter: parent.horizontalCenter; top: top.bottom; topMargin: 12 }
         onClearRequested: workspace.clearRequested()
     }
 
