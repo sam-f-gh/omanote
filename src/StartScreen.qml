@@ -55,7 +55,12 @@ Item {
                     onClicked: index === 0 ? backend.newNote() : backend.openDialog()
                     background: Rectangle {
                         radius: theme.radius > 0 ? Math.min(14, theme.radius + 4) : 0
-                        color: card.down ? Qt.alpha(theme.accent, 0.18) : card.hovered ? Qt.alpha(theme.foreground, 0.07) : theme.surface
+                        // All three states are opaque: ColorAnimation interpolates
+                        // straight RGBA, so fading between an opaque and a
+                        // translucent colour flashes darker (or lighter) midway.
+                        color: card.down ? Qt.tint(theme.background, Qt.alpha(theme.accent, 0.18))
+                             : card.hovered ? Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.07))
+                             : theme.surface
                         border.width: 1
                         border.color: card.hovered ? theme.accent : Qt.alpha(theme.foreground, 0.12)
                         Behavior on color { ColorAnimation { duration: 90 } }
