@@ -2,9 +2,11 @@
 
 #include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRandomGenerator>
 #include <QSaveFile>
 #include <QTemporaryFile>
 #include <cstdio>
@@ -12,12 +14,18 @@
 #include <algorithm>
 
 #include <qpdf/Buffer.hh>
+#include <qpdf/Pipeline.hh>
 #include <qpdf/QPDF.hh>
 #include <qpdf/QPDFExc.hh>
 #include <qpdf/QPDFObjectHandle.hh>
 #include <qpdf/QPDFPageDocumentHelper.hh>
 #include <qpdf/QPDFPageObjectHelper.hh>
 #include <qpdf/QPDFWriter.hh>
+
+FileStamp FileStamp::of(const QString &path) {
+    const QFileInfo info(path);
+    return info.exists() ? FileStamp{info.size(), info.lastModified()} : FileStamp{};
+}
 
 PdfSource::~PdfSource() = default;
 
@@ -111,9 +119,27 @@ Geometry geometry(QPDFPageObjectHelper &page) {
     return g;
 }
 
+// Collects a stream's data up to a limit: a few hundred compressed kilobytes
+// can unpack to gigabytes, and no real notebook comes near this.
+class Collector : public Pipeline {
+public:
+    static constexpr qsizetype Limit = 256 << 20;
+    Collector() : Pipeline("omanote", nullptr) {}
+    void write(unsigned char const *data, size_t len) override {
+        overflow = overflow || qsizetype(len) > Limit - bytes.size();
+        if (!overflow)
+            bytes.append(reinterpret_cast<const char *>(data), qsizetype(len));
+    }
+    void finish() override {}
+    QByteArray bytes;
+    bool overflow = false;
+};
+
 QByteArray streamBytes(QOH stream) {
-    auto buf = stream.getStreamData(qpdf_dl_generalized);
-    return buf ? QByteArray(reinterpret_cast<const char *>(buf->getBuffer()), qsizetype(buf->getSize())) : QByteArray();
+    Collector out;
+    if (!stream.pipeStreamData(&out, 0, qpdf_dl_generalized, true) || out.overflow)
+        return {};
+    return out.bytes;
 }
 
 QOH ourInfo(QPDF &q) {
@@ -137,6 +163,88 @@ void removeOurs(QOH array) {
             array.eraseItem(i);
 }
 
+QOH pageXObjects(QPDFPageObjectHelper &page) {
+    QOH resources = page.getAttribute("/Resources", false);
+    return resources.isDictionary() ? resources.getKey("/XObject") : QOH::newNull();
+}
+
+bool isFormName(const std::string &key) { return key.rfind(FormName, 0) == 0; }
+
+// The form drawing a page's Omanote ink, or null.
+QOH inkForm(QPDFPageObjectHelper &page) {
+    QOH xobjects = pageXObjects(page);
+    if (xobjects.isDictionary())
+        for (const auto &key : xobjects.getKeys())
+            if (isFormName(key) && ours(xobjects.getKey(key)))
+                return xobjects.getKey(key);
+    return QOH::newNull();
+}
+
+// Whether a save would strip anything from this page.
+bool carriesInk(QPDFPageObjectHelper &page) {
+    if (!inkForm(page).isNull())
+        return true;
+    QOH contents = page.getObjectHandle().getKey("/Contents");
+    if (!contents.isArray())
+        return ours(contents);
+    for (auto &item : contents.getArrayAsVector())
+        if (ours(item))
+            return true;
+    return false;
+}
+
+// Turns a page's Omanote ink into ordinary content: no longer hidden while
+// editing, nor stripped by the next save.
+void adoptInk(QPDFPageObjectHelper &page) {
+    auto release = [](QOH o) {
+        if (o.isStream() && ours(o)) {
+            o.getDict().removeKey(Marker);
+            o.getDict().removeKey("/OC");
+        }
+    };
+    QOH contents = page.getObjectHandle().getKey("/Contents");
+    if (contents.isArray())
+        for (auto &item : contents.getArrayAsVector())
+            release(item);
+    else
+        release(contents);
+    QOH xobjects = pageXObjects(page);
+    if (xobjects.isDictionary())
+        for (const auto &key : xobjects.getKeys())
+            release(xobjects.getKey(key));
+}
+
+QByteArray rgb(const QColor &c) {
+    return QByteArray::number(c.redF(), 'f', 3) + ' ' + QByteArray::number(c.greenF(), 'f', 3) + ' ' +
+           QByteArray::number(c.blueF(), 'f', 3) + " rg\n";
+}
+
+// Does this form's content show these strokes? Files from before 0.1.4 don't
+// name the stroke data a page's ink came from, so compare what is drawn: each
+// stroke is a color line and then its outline's first point.
+bool draws(const QByteArray &content, const QList<StrokePtr> &strokes) {
+    QList<StrokePtr> order;
+    for (const bool highlighter : {true, false})
+        for (const auto &s : strokes)
+            if ((s->tool == Tool::Highlighter) == highlighter)
+                order.append(s);
+    qsizetype at = 0;
+    for (const auto &s : order) {
+        const qsizetype end = content.indexOf(" rg\n", at);
+        if (end < 0)
+            return false;
+        const qsizetype line = content.lastIndexOf('\n', end) + 1;
+        at = end + 4;
+        if (content.mid(line, at - line) != rgb(s->color))
+            return false;
+        const QList<QByteArray> point = content.mid(at, content.indexOf('\n', at) - at).split(' ');
+        if (point.size() != 3 || point[2] != "m" ||
+            !s->bounds().adjusted(-1, -1, 1, 1).contains(QPointF(point[0].toDouble(), point[1].toDouble())))
+            return false;
+    }
+    return content.indexOf(" rg\n", at) < 0;
+}
+
 // Removes every trace of Omanote ink and metadata, leaving the PDF as it was
 // before Omanote first touched it.
 void strip(QPDF &q) {
@@ -156,8 +264,10 @@ void strip(QPDF &q) {
         QOH resources = dict.getKey("/Resources");
         if (resources.isDictionary()) {
             QOH xobjects = resources.getKey("/XObject");
-            if (xobjects.isDictionary() && xobjects.hasKey(FormName))
-                xobjects.removeKey(FormName);
+            if (xobjects.isDictionary())
+                for (const auto &key : xobjects.getKeys())
+                    if (isFormName(key) && ours(xobjects.getKey(key)))
+                        xobjects.removeKey(key);
         }
     }
 
@@ -205,11 +315,6 @@ QByteArray writeMemory(QPDF &q) {
     return QByteArray(reinterpret_cast<const char *>(buf->getBuffer()), qsizetype(buf->getSize()));
 }
 
-QByteArray rgb(const QColor &c) {
-    return QByteArray::number(c.redF(), 'f', 3) + ' ' + QByteArray::number(c.greenF(), 'f', 3) + ' ' +
-           QByteArray::number(c.blueF(), 'f', 3) + " rg\n";
-}
-
 // Registers the "Omanote Ink" layer so viewers can toggle it.
 QOH layer(QPDF &q) {
     QOH ocg = QOH::newDictionary();
@@ -243,7 +348,9 @@ QOH layer(QPDF &q) {
     return ocg;
 }
 
-void addInk(QPDF &q, QPDFPageObjectHelper &page, const QList<StrokePtr> &strokes, QOH ocg) {
+// `key` names the page's stroke data, so ink and strokes still find each other
+// after another program moves or removes pages.
+void addInk(QPDF &q, QPDFPageObjectHelper &page, const QList<StrokePtr> &strokes, QOH ocg, const QString &key) {
     const Geometry g = geometry(page);
     const double w = g.size.width(), h = g.size.height();
 
@@ -278,7 +385,7 @@ void addInk(QPDF &q, QPDFPageObjectHelper &page, const QList<StrokePtr> &strokes
     res.replaceKey("/ExtGState", gsDict);
     fd.replaceKey("/Resources", res);
     fd.replaceKey("/OC", ocg);
-    fd.replaceKey(Marker, QOH::newBool(true));
+    fd.replaceKey(Marker, QOH::newString(key.toStdString()));
 
     // Resources are often shared between pages; copy before adding ours so
     // one page's ink never shows up on another.
@@ -287,7 +394,11 @@ void addInk(QPDF &q, QPDFPageObjectHelper &page, const QList<StrokePtr> &strokes
     resources = resources.isDictionary() ? resources.shallowCopy() : QOH::newDictionary();
     QOH xobjects = resources.getKey("/XObject");
     xobjects = xobjects.isDictionary() ? xobjects.shallowCopy() : QOH::newDictionary();
-    xobjects.replaceKey(FormName, form);
+    // The plain name may be taken by earlier ink that became page content.
+    std::string name = FormName;
+    for (int i = 2; xobjects.hasKey(name); ++i)
+        name = FormName + std::to_string(i);
+    xobjects.replaceKey(name, form);
     resources.replaceKey("/XObject", xobjects);
     dict.replaceKey("/Resources", resources);
 
@@ -295,7 +406,7 @@ void addInk(QPDF &q, QPDFPageObjectHelper &page, const QList<StrokePtr> &strokes
     // can't skew the ink, then draw the ink form last.
     QOH head = q.newStream("q\n");
     head.getDict().replaceKey(Marker, QOH::newBool(true));
-    QOH tail = q.newStream("Q\nq " + FormName + " Do Q\n");
+    QOH tail = q.newStream("Q\nq " + name + " Do Q\n");
     tail.getDict().replaceKey(Marker, QOH::newBool(true));
     page.addPageContents(head, true);
     page.addPageContents(tail, false);
@@ -319,6 +430,8 @@ QString describe(const std::exception &e) {
 }
 
 bool load(const QString &path, Loaded &out, QString &error) {
+    // Taken before reading, so a change made meanwhile counts as one.
+    const FileStamp stamp = FileStamp::of(path);
     const SourcePtr source = PdfSource::open(path, error);
     if (!source)
         return false;
@@ -334,38 +447,88 @@ bool load(const QString &path, Loaded &out, QString &error) {
             return false;
         }
 
-        QJsonArray metaPages;
         const QJsonObject meta = QJsonDocument::fromJson(readMeta(q)).object();
         const bool omanote = meta.value("format").toString() == "omanote" &&
                              meta.value("version").toInt() >= 1 && meta.value("version").toInt() <= FormatVersion;
+        struct Entry { QString key; bool note; QList<StrokePtr> strokes; bool used = false; };
+        std::vector<Entry> entries;
         if (omanote)
-            metaPages = meta.value("pages").toArray();
-        // Ink only maps back if the page structure is the one we wrote; if
-        // another tool reshuffled pages, keep the PDF and drop stale strokes.
-        const bool mapped = omanote && metaPages.size() == int(pages.size());
+            for (const auto &value : meta.value("pages").toArray()) {
+                const QJsonObject p = value.toObject();
+                Entry entry{p.value("key").toString(), p.value("note").toBool(), {}};
+                for (const auto &s : p.value("strokes").toArray())
+                    if (auto stroke = Ink::fromJson(s.toObject()))
+                        entry.strokes.append(stroke);
+                entries.push_back(std::move(entry));
+            }
+
+        // The strokes behind a page's ink. Other programs move, remove and
+        // merge pages, so position alone proves nothing.
+        auto match = [&](QPDFPageObjectHelper &page, size_t index) -> Entry * {
+            QOH form = inkForm(page);
+            if (entries.empty() || !form.isStream())
+                return nullptr;
+            QOH marker = form.getDict().getKey(Marker);
+            if (marker.isString()) {
+                const QString key = QString::fromStdString(marker.getStringValue());
+                for (auto &entry : entries)
+                    if (entry.key == key)
+                        return &entry;
+                return nullptr;
+            }
+            const QByteArray content = streamBytes(form);
+            if (index < entries.size() && !entries[index].strokes.isEmpty() && draws(content, entries[index].strokes))
+                return &entries[index];
+            for (auto &entry : entries)
+                if (!entry.strokes.isEmpty() && draws(content, entry.strokes))
+                    return &entry;
+            return nullptr;
+        };
 
         out = Loaded{};
+        out.stamp = stamp;
         out.omanote = omanote;
         out.origin = omanote ? meta.value("origin").toString("external") : "external";
+        bool inked = false, inPlace = entries.size() == pages.size();
+        std::vector<size_t> loose; // Pages whose ink has no strokes to go with it.
         for (size_t i = 0; i < pages.size(); ++i) {
             PageData data;
             data.size = geometry(pages[i]).size;
             data.source = int(i);
             data.note = false;
-            if (mapped) {
-                const QJsonObject p = metaPages[int(i)].toObject();
-                data.note = p.value("note").toBool();
-                for (const auto &s : p.value("strokes").toArray())
-                    if (auto stroke = Ink::fromJson(s.toObject()))
-                        data.strokes.append(stroke);
+            if (carriesInk(pages[i])) {
+                inked = true;
+                if (Entry *entry = match(pages[i], i)) {
+                    entry->used = true;
+                    data.note = entry->note;
+                    data.strokes = entry->strokes;
+                    inPlace = inPlace && entry == &entries[i];
+                } else {
+                    loose.push_back(i);
+                }
             }
             out.pages.append(data);
         }
-        // Old ink is hidden at render time through its layer. Only if a
-        // foreign tool broke the layer wiring is a stripped copy needed.
-        if ((omanote || ourInfo(q).isDictionary()) && !layerToggleable(q)) {
+        inPlace = inPlace && loose.empty() &&
+                  std::all_of(entries.begin(), entries.end(), [](const Entry &e) { return e.used || e.strokes.isEmpty(); });
+        // Blank paper carries nothing to match, but untouched page order tells.
+        for (size_t i = 0; inPlace && i < pages.size(); ++i)
+            out.pages[qsizetype(i)].note = entries[i].note;
+
+        // Old ink is hidden at render time through its layer. Only if another
+        // program broke that wiring is a rewritten copy needed: ink we have
+        // the strokes for is stripped, and any other stays as page content,
+        // since hiding it (and stripping it on save) would destroy it.
+        if (!loose.empty() || (inked && !layerToggleable(q))) {
+            for (size_t i : loose)
+                adoptInk(pages[i]);
             strip(q);
+            out.keptInk = !loose.empty();
             out.source = PdfSource::fromBytes(writeMemory(q));
+            if (!out.source) {
+                error = QObject::tr("Couldn't create a temporary file");
+                return false;
+            }
         } else {
             out.source = source;
         }
@@ -377,7 +540,7 @@ bool load(const QString &path, Loaded &out, QString &error) {
 }
 
 bool save(const SourcePtr &source, const QList<PageData> &pages, const QString &origin, const QString &path,
-          QString &error) {
+          QString &error, FileStamp *written) {
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
         error = QObject::tr("Couldn't save %1: %2").arg(path, file.errorString());
@@ -406,17 +569,25 @@ bool save(const SourcePtr &source, const QList<PageData> &pages, const QString &
         QJsonArray metaPages;
         std::vector<QPDFPageObjectHelper> result;
         for (const auto &p : pages) {
-            QPDFPageObjectHelper page = p.source >= 0 && p.source < int(originals.size())
-                                            ? originals[size_t(p.source)] : newPage(q, p.size);
+            // Another program can rewrite the opened file in place with fewer
+            // pages. Ink from a page that's gone moves to blank paper; without
+            // ink there is nothing left of it to write.
+            const bool gone = p.source >= int(originals.size());
+            if (gone && p.strokes.isEmpty())
+                continue;
+            QPDFPageObjectHelper page = p.source >= 0 && !gone ? originals[size_t(p.source)] : newPage(q, p.size);
+            const QString key = QString::number(QRandomGenerator::global()->generate64(), 16);
             if (!p.strokes.isEmpty())
-                addInk(q, page, p.strokes, ocg);
+                addInk(q, page, p.strokes, ocg, key);
             result.push_back(page);
 
             QJsonArray strokes;
             for (const auto &s : p.strokes)
                 strokes.append(Ink::toJson(*s));
-            metaPages.append(QJsonObject{{"note", p.note}, {"strokes", strokes}});
+            metaPages.append(QJsonObject{{"key", key}, {"note", p.note}, {"strokes", strokes}});
         }
+        if (result.empty())
+            throw std::runtime_error("the original has no pages left");
         for (auto &page : originals)
             helper.removePage(page);
         for (auto &page : result)
@@ -443,11 +614,13 @@ bool save(const SourcePtr &source, const QList<PageData> &pages, const QString &
 
         // Stream straight into QSaveFile's temporary file through a second
         // descriptor on it; commit() then renames it over the target.
+        // qpdf keeps the name's pointer, not a copy, until it has written.
+        const QByteArray name = path.toLocal8Bit();
         FILE *out = fdopen(dup(file.handle()), "wb");
         if (!out)
             throw std::runtime_error("can't open the temporary file");
         QPDFWriter writer(q);
-        writer.setOutputFile(path.toLocal8Bit().constData(), out, true);
+        writer.setOutputFile(name.constData(), out, true);
         writer.setObjectStreamMode(qpdf_o_generate);
         writer.write();
     } catch (const std::exception &e) {
@@ -459,6 +632,8 @@ bool save(const SourcePtr &source, const QList<PageData> &pages, const QString &
         error = QObject::tr("Couldn't save %1: %2").arg(path, file.errorString());
         return false;
     }
+    if (written)
+        *written = FileStamp::of(path);
     return true;
 }
 

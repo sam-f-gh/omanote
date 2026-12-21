@@ -60,8 +60,8 @@ public:
     // uses prepareSave() + PdfStore on a worker + finishSave().
     bool save(const QString &path, QString *error);
     SaveJob prepareSave() const;
-    static bool writeJob(const SaveJob &job, const QString &path, QString *error);
-    void finishSave(const SaveJob &job, const QString &path);
+    static bool writeJob(const SaveJob &job, const QString &path, QString *error, FileStamp *written = nullptr);
+    void finishSave(const SaveJob &job, const QString &path, const FileStamp &written);
 
     const QList<PagePtr> &pages() const { return m_pages; }
     int pageCount() const { return m_pages.size(); }
@@ -80,13 +80,20 @@ public:
 
     bool canUndo() const { return m_index > 0; }
     bool canRedo() const { return m_index < int(m_history.size()); }
-    bool dirty() const { return m_index != m_savedIndex; }
+    bool dirty() const { return m_index != m_savedIndex || erasing(); }
+    // Bumped by every edit, undo and redo.
+    quint64 version() const { return m_version; }
+    // Whether another program changed the file since it was read or saved.
+    bool changedOnDisk() const;
 
     void addStroke(const PagePtr &page, const StrokePtr &stroke);
     // Erasing one gesture is one undo step; strokes vanish as they're touched.
     void beginErase();
     void eraseLive(const PagePtr &page, const StrokePtr &stroke);
     void endErase();
+    // The page a stroke in progress will land on (null when it ends): it can't
+    // go away meanwhile, so undo and redo wait and a save doesn't trim it.
+    void setWritingOn(const PagePtr &page) { m_writingOn = page; }
     bool clearPage(const PagePtr &page);
     PagePtr insertPage(int index);
     // Fresh paper at the end, outside undo history (like the trailing sheet):
@@ -116,6 +123,7 @@ private:
     void run(std::unique_ptr<Command> command);
     void push(std::unique_ptr<Command> command);
     void ensureTrailingPage();
+    bool erasing() const; // Strokes already gone in an unfinished gesture.
     bool referenced(const PagePtr &page) const; // By undo history or an erase in progress.
 
     QList<PagePtr> m_pages;
@@ -127,6 +135,8 @@ private:
     int m_index = 0;
     int m_savedIndex = 0;
     std::unique_ptr<Command> m_pendingErase;
+    PagePtr m_writingOn;
+    FileStamp m_stamp; // The file as last read or saved.
     // Bumped by every edit, undo and redo: a save marks the document clean
     // only if nothing changed while it ran. History positions alone can't
     // tell, since undo-then-draw or a full history land on the same index.

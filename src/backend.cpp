@@ -29,20 +29,30 @@ Backend::Backend(FilePicker *picker, QObject *parent)
     m_highlightSize = std::clamp(m_settings.value("highlightSize", 1).toInt(), 0, 2);
 
     connect(m_picker, &FilePicker::opened, this, [this](const QString &path) {
-        setBusy(false);
-        openFile(path);
+        m_picking = false;
+        load(path);
     });
-    connect(m_picker, &FilePicker::saved, this, [this](const QString &path) {
-        setBusy(false);
+    connect(m_picker, &FilePicker::saved, this, [this](const QString &path, bool replaces) {
+        m_picking = false;
+        updateBusy();
+        if (!m_doc || m_doc != m_saveAsDoc) {
+            cancelAwaitingSave(); // Asked for a document that's closed now.
+            return;
+        }
         m_awaitingSave = false;
-        saveTo(path);
+        if (replaces)
+            askOverwrite(path, false);
+        else
+            saveTo(path);
     });
     connect(m_picker, &FilePicker::cancelled, this, [this] {
-        setBusy(false);
+        m_picking = false;
+        updateBusy();
         cancelAwaitingSave();
     });
     connect(m_picker, &FilePicker::failed, this, [this](const QString &message) {
-        setBusy(false);
+        m_picking = false;
+        updateBusy();
         cancelAwaitingSave();
         reportError(message);
     });
@@ -87,44 +97,64 @@ void Backend::cancelAwaitingSave() {
     }
 }
 
-void Backend::setBusy(bool busy) {
-    if (busy != m_busy) {
-        m_busy = busy;
+void Backend::updateBusy() {
+    if (busy() != m_wasBusy) {
+        m_wasBusy = busy();
         emit busyChanged();
     }
 }
 
 void Backend::newNote() {
+    cancelLoad();
     setError({});
     setDocument(Document::createNote());
 }
 
 void Backend::openDialog() {
-    setBusy(true);
+    rememberDocument();
+    m_picking = true;
+    updateBusy();
     m_picker->openPdf();
+}
+
+void Backend::openFile(const QString &pathOrUrl) {
+    rememberDocument();
+    const QUrl url(pathOrUrl);
+    load(url.isLocalFile() ? url.toLocalFile() : pathOrUrl);
+}
+
+void Backend::rememberDocument() {
+    m_replacing = m_doc;
+    m_replacingVersion = m_doc ? m_doc->version() : 0;
 }
 
 // Parsing runs on a worker so a big PDF never freezes the window; the
 // result is applied only if nothing newer was asked for meanwhile.
-void Backend::openFile(const QString &pathOrUrl) {
-    const QUrl url(pathOrUrl);
-    const QString path = url.isLocalFile() ? url.toLocalFile() : pathOrUrl;
+void Backend::load(const QString &path) {
     const int ticket = ++m_openTicket;
-    setBusy(true);
+    m_loading = true;
+    updateBusy();
     struct Result { bool ok; PdfStore::Loaded loaded; QString error; };
     auto *watcher = new QFutureWatcher<Result>(this);
     connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher, path, ticket] {
         watcher->deleteLater();
         if (ticket != m_openTicket)
             return;
-        setBusy(false);
-        Result r = watcher->result();
+        m_loading = false;
+        updateBusy();
+        const Result r = watcher->result();
         if (!r.ok) {
             reportError(r.error);
             return;
         }
-        setError({});
-        setDocument(Document::fromLoaded(path, r.loaded));
+        // The window stays usable while the dialog is up and the file loads.
+        const bool agreed = m_doc == m_replacing && (!m_doc || m_doc->version() == m_replacingVersion);
+        if (m_doc && m_doc->dirty() && !agreed) {
+            m_opened = Opened{path, r.loaded};
+            emit replaceAsked();
+            return;
+        }
+        show(path, r.loaded);
     });
     watcher->setFuture(QtConcurrent::run([path] {
         Result r;
@@ -133,25 +163,57 @@ void Backend::openFile(const QString &pathOrUrl) {
     }));
 }
 
+void Backend::cancelLoad() {
+    ++m_openTicket;
+    m_loading = false;
+    updateBusy();
+}
+
+void Backend::show(const QString &path, const PdfStore::Loaded &loaded) {
+    setError({});
+    setDocument(Document::fromLoaded(path, loaded));
+    if (loaded.keptInk)
+        emit status(tr("Some earlier ink can't be edited anymore and is now part of the page"));
+}
+
+void Backend::acceptOpen() {
+    if (const auto opened = std::exchange(m_opened, std::nullopt))
+        show(opened->path, opened->loaded);
+}
+
+void Backend::cancelOpen() { m_opened.reset(); }
+
 void Backend::save() {
     if (!m_doc)
         return;
-    if (m_saving) {
-        saveTo(m_savePath); // Queues behind the running save, same file.
+    if (m_saving && m_running.doc == m_doc) {
+        saveTo(m_running.path); // Queues behind the running save, same file.
         return;
     }
     if (m_doc->needsSaveAs()) {
         saveAs();
         return;
     }
-    saveTo(m_doc->filePath());
+    const QString path = m_doc->filePath();
+    // Nothing new to write: leave the file, and its date, alone.
+    if (!m_doc->dirty() && QFileInfo::exists(path)) {
+        emit status(tr("No changes to save"));
+        emit saved();
+        return;
+    }
+    if (m_doc->changedOnDisk())
+        askOverwrite(path, true);
+    else
+        saveTo(path);
 }
 
 void Backend::saveAs() {
     if (!m_doc)
         return;
     m_awaitingSave = true;
-    setBusy(true);
+    m_saveAsDoc = m_doc;
+    m_picking = true;
+    updateBusy();
     QString suggestion = m_doc->filePath();
     if (!suggestion.isEmpty() && m_doc->isExternal() && !m_doc->fromOmanote()) {
         // Never suggest overwriting someone else's original.
@@ -159,6 +221,22 @@ void Backend::saveAs() {
         suggestion = info.absolutePath() + "/" + info.completeBaseName() + tr(" (notes)") + ".pdf";
     }
     m_picker->savePdf(suggestion);
+}
+
+void Backend::askOverwrite(const QString &path, bool changed) {
+    m_unconfirmed = Save{m_doc, path};
+    emit overwriteAsked(QFileInfo(path).fileName(), changed);
+}
+
+void Backend::acceptOverwrite() {
+    const auto save = std::exchange(m_unconfirmed, std::nullopt);
+    if (save && save->doc && save->doc == m_doc)
+        saveTo(save->path);
+}
+
+void Backend::cancelOverwrite() {
+    if (std::exchange(m_unconfirmed, std::nullopt))
+        emit saveCancelled();
 }
 
 // The PDF is built and written on a worker from a snapshot, so saving a
@@ -169,47 +247,61 @@ bool Backend::saveTo(const QString &path) {
     if (m_saving) {
         // Asked again mid-save (say, Save in the close prompt after more
         // ink): run once the current one is done, and only then report
-        // saved, so nothing acts on a file that misses the newest ink.
-        m_queuedSave = path;
-        setBusy(true);
+        // saved, so nothing acts on a file that misses the newest ink. The
+        // running save may also belong to a document closed since.
+        m_queued = Save{m_doc, path};
         return true;
     }
     m_saving = true;
-    m_savePath = path;
-    setBusy(true);
+    m_running = Save{m_doc, path};
+    updateBusy();
     const SaveJob job = m_doc->prepareSave();
-    QPointer<Document> doc = m_doc;
-    struct Result { bool ok; QString error; };
+    struct Result { bool ok; QString error; FileStamp written; };
     auto *watcher = new QFutureWatcher<Result>(this);
-    connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher, job, path, doc] {
+    connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher, job] {
         watcher->deleteLater();
         m_saving = false;
-        const QString queued = std::exchange(m_queuedSave, QString());
+        const Save done = std::exchange(m_running, Save{});
+        const auto queued = std::exchange(m_queued, std::nullopt);
         const Result r = watcher->result();
-        if (!r.ok) {
-            setBusy(false);
-            emit status(r.error);
-            emit saveCancelled();
+        if (r.ok && done.doc) {
+            done.doc->finishSave(job, done.path, r.written);
+            emit titleChanged();
+        }
+        const bool current = done.doc && done.doc == m_doc;
+        const bool follows = queued && queued->doc && queued->doc == m_doc;
+        // A failed save would only fail again, unless the next one differs.
+        if (follows && (!current || queued->path != done.path || (r.ok && m_doc->dirty()))) {
+            if (!r.ok)
+                reportError(r.error);
+            saveTo(queued->path); // saved() comes when this one finishes.
             return;
         }
-        if (doc)
-            doc->finishSave(job, path);
-        emit titleChanged();
-        if (!queued.isEmpty() && doc && doc == m_doc && (doc->dirty() || queued != path) && saveTo(queued))
-            return; // saved() comes when the follow-up finishes.
-        setBusy(false);
-        emit status(tr("Saved %1").arg(QFileInfo(path).fileName()));
-        emit saved();
+        updateBusy();
+        if (r.ok)
+            emit status(tr("Saved %1").arg(QFileInfo(done.path).fileName()));
+        else
+            reportError(r.error);
+        // Whatever waits on a save waits for the open document's.
+        if (!current)
+            return;
+        if (r.ok)
+            emit saved();
+        else
+            emit saveCancelled();
     });
     watcher->setFuture(QtConcurrent::run([job, path] {
         Result r;
-        r.ok = Document::writeJob(job, path, &r.error);
+        r.ok = Document::writeJob(job, path, &r.error, &r.written);
         return r;
     }));
     return true;
 }
 
-void Backend::closeDocument() { setDocument(nullptr); }
+void Backend::closeDocument() {
+    cancelLoad();
+    setDocument(nullptr);
+}
 
 void Backend::store() {
     m_settings.setValue("penColor", m_penColor);

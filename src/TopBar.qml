@@ -29,6 +29,7 @@ Rectangle {
         Label {
             Layout.maximumWidth: Math.max(0, left.width - 70)
             text: backend.title
+            textFormat: Text.PlainText
             elide: Text.ElideMiddle
             color: theme.foreground
             font.pixelSize: 14

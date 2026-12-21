@@ -80,6 +80,7 @@ Item {
 
     Label {
         id: status
+        textFormat: Text.PlainText // Messages quote file names and paths.
         anchors { left: parent.left; bottom: parent.bottom; margins: 16 }
         elide: Text.ElideRight
         color: theme.foreground

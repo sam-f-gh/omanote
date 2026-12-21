@@ -227,8 +227,10 @@ NoteView::~NoteView() { qApp->removeEventFilter(this); }
 void NoteView::setDocument(Document *doc) {
     if (doc == m_doc)
         return;
-    if (m_doc)
+    if (m_doc) {
         disconnect(m_doc, nullptr, this, nullptr);
+        m_doc->setWritingOn(nullptr);
+    }
     m_doc = doc;
     m_tiles.clear();
     m_stroke.reset();
@@ -886,6 +888,7 @@ void NoteView::beginStroke(QPointF pos, double pressure, bool erase, Source sour
     }
     m_gesture = Gesture::Ink;
     m_strokePage = m_doc->page(index);
+    m_doc->setWritingOn(m_strokePage);
     m_stroke = std::make_shared<Stroke>();
     m_stroke->id = Document::newId();
     m_stroke->tool = m_tool;
@@ -924,6 +927,7 @@ void NoteView::endStroke() {
         auto page = m_strokePage;
         m_stroke.reset();
         m_strokePage.reset();
+        m_doc->setWritingOn(nullptr);
         stroke->samples = Ink::simplify(stroke->samples, stroke->tool, stroke->width);
         m_doc->addStroke(page, stroke);
         // The layer keeps showing it until the tiles catch up.
@@ -1064,6 +1068,10 @@ bool NoteView::eventFilter(QObject *watched, QEvent *event) {
         m_stylusNear = true;
         m_stylusClock.restart();
     } else if (type == QEvent::TabletLeaveProximity) {
+        // Gone without a release: what it was doing ends here.
+        if (m_source == Source::Stylus)
+            finishGesture();
+        m_stylusDown = false;
         m_stylusNear = false;
         m_stylusClock.restart();
         setHover(m_overlay->hover, false);
@@ -1106,8 +1114,12 @@ void NoteView::tabletEvent(QTabletEvent *e, QPointF pos) {
 
     switch (e->type()) {
     case QEvent::TabletPress:
-        if (m_source == Source::Touch || m_source == Source::Mouse)
-            cancelGesture(); // The pen wins over a resting palm.
+        // The pen wins over a resting palm; a mouse stroke or erase ends
+        // here, kept and undoable.
+        if (m_source == Source::Touch)
+            cancelGesture();
+        else if (m_source != Source::None)
+            finishGesture();
         stopFling();
         m_stylusDown = true;
         beginStroke(pos, pressure, erase, Source::Stylus);
@@ -1141,6 +1153,7 @@ void NoteView::mousePressEvent(QMouseEvent *e) {
     e->accept();
     if (!realMouse(e) || m_stylusDown || m_source != Source::None)
         return;
+    m_mouseButton = e->button();
     if (e->button() == Qt::LeftButton)
         beginStroke(e->position(), 0.5, false, Source::Mouse);
     else if (e->button() == Qt::MiddleButton)
@@ -1159,7 +1172,7 @@ void NoteView::mouseMoveEvent(QMouseEvent *e) {
 
 void NoteView::mouseReleaseEvent(QMouseEvent *e) {
     e->accept();
-    if (!realMouse(e) || m_source != Source::Mouse)
+    if (!realMouse(e) || m_source != Source::Mouse || e->button() != m_mouseButton)
         return;
     finishGesture();
 }

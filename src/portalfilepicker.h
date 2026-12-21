@@ -14,6 +14,9 @@ public:
 
     void openPdf() override;
     void savePdf(const QString &suggestedPath) override;
+    // The path to save to for a name typed in the dialog, and whether that
+    // replaces a file the dialog, which saw only the typed name, didn't ask about.
+    static std::pair<QString, bool> saveTarget(const QString &typed);
 
 private slots:
     void handleResponse(uint response, const QVariantMap &results);

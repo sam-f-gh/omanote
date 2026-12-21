@@ -99,6 +99,7 @@ Document *Document::fromLoaded(const QString &path, const PdfStore::Loaded &load
     auto *doc = new Document(parent);
     doc->m_source = loaded.source;
     doc->m_filePath = QFileInfo(path).absoluteFilePath();
+    doc->m_stamp = loaded.stamp;
     doc->m_fromOmanote = loaded.omanote;
     doc->m_external = loaded.origin != "note";
     for (const auto &data : loaded.pages) {
@@ -144,24 +145,25 @@ SaveJob Document::prepareSave() const {
 
 // Runs on any thread: the job holds its own copies and committed strokes
 // are immutable, so the GUI can keep drawing meanwhile.
-bool Document::writeJob(const SaveJob &job, const QString &path, QString *error) {
+bool Document::writeJob(const SaveJob &job, const QString &path, QString *error, FileStamp *written) {
     QString message;
-    if (!PdfStore::save(job.source, job.pages, job.origin, path, message)) {
+    if (!PdfStore::save(job.source, job.pages, job.origin, path, message, written)) {
         if (error) *error = message;
         return false;
     }
     return true;
 }
 
-void Document::finishSave(const SaveJob &job, const QString &path) {
+void Document::finishSave(const SaveJob &job, const QString &path, const FileStamp &written) {
     m_filePath = QFileInfo(path).absoluteFilePath();
+    m_stamp = written;
     m_fromOmanote = true;
     // Leading blanks are gone from the file, so drop them here too (unless
     // the user wrote on one meanwhile). Their history could resurrect ink on
     // pages that no longer exist, so history starts fresh from the file.
     bool trimmed = false;
     for (const auto &page : job.leadingBlanks) {
-        if (!page->hasInk() && m_pages.size() > 1 && m_pages.removeOne(page))
+        if (!page->hasInk() && page != m_writingOn && m_pages.size() > 1 && m_pages.removeOne(page))
             trimmed = true;
     }
     // Anything done while the save ran isn't in the file, so the document
@@ -182,10 +184,18 @@ void Document::finishSave(const SaveJob &job, const QString &path) {
 
 bool Document::save(const QString &path, QString *error) {
     const SaveJob job = prepareSave();
-    if (!writeJob(job, path, error))
+    FileStamp written;
+    if (!writeJob(job, path, error, &written))
         return false;
-    finishSave(job, path);
+    finishSave(job, path, written);
     return true;
+}
+
+bool Document::changedOnDisk() const {
+    if (m_filePath.isEmpty())
+        return false;
+    const FileStamp now = FileStamp::of(m_filePath);
+    return now.exists() && now != m_stamp; // A deleted file has nothing to lose.
 }
 
 void Document::touch(const PagePtr &page, const QRectF &region) {
@@ -240,7 +250,14 @@ void Document::addStroke(const PagePtr &page, const StrokePtr &stroke) {
     run(std::make_unique<AddStroke>(page, stroke));
 }
 
-void Document::beginErase() { m_pendingErase = std::make_unique<EraseStrokes>(); }
+void Document::beginErase() {
+    endErase(); // An interrupted gesture is still a step to undo.
+    m_pendingErase = std::make_unique<EraseStrokes>();
+}
+
+bool Document::erasing() const {
+    return m_pendingErase && !static_cast<const EraseStrokes *>(m_pendingErase.get())->items.empty();
+}
 
 void Document::eraseLive(const PagePtr &page, const StrokePtr &stroke) {
     if (!m_pendingErase)
@@ -250,12 +267,15 @@ void Document::eraseLive(const PagePtr &page, const StrokePtr &stroke) {
         return;
     page->strokes.removeAt(index);
     ++m_version;
+    const bool first = !erasing();
     static_cast<EraseStrokes *>(m_pendingErase.get())->items.push_back({page, stroke, index});
     touch(page, stroke->bounds());
+    if (first)
+        emit historyChanged(); // Unsaved from the first stroke gone.
 }
 
 void Document::endErase() {
-    if (m_pendingErase && !static_cast<EraseStrokes *>(m_pendingErase.get())->items.empty())
+    if (erasing())
         push(std::move(m_pendingErase));
     m_pendingErase.reset();
 }
@@ -301,6 +321,8 @@ bool Document::trimPaperAfter(int index) {
 }
 
 void Document::undo() {
+    if (m_writingOn)
+        return;
     endErase();
     if (!canUndo())
         return;
@@ -310,6 +332,8 @@ void Document::undo() {
 }
 
 void Document::redo() {
+    if (m_writingOn)
+        return;
     endErase();
     if (!canRedo())
         return;

@@ -208,6 +208,7 @@ private:
 
     Gesture m_gesture = Gesture::None;
     Source m_source = Source::None;
+    Qt::MouseButton m_mouseButton = Qt::NoButton; // The one that began the mouse gesture.
     PagePtr m_strokePage;
     StrokePtr m_stroke;
     double m_smoothedPressure = 0.5;

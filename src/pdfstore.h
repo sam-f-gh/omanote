@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QList>
 #include <QSizeF>
 #include <QString>
@@ -10,6 +11,15 @@
 #include <memory>
 
 class QFile;
+
+// What a file on disk looked like, to notice another program changing it.
+struct FileStamp {
+    qint64 size = -1;
+    QDateTime modified;
+    static FileStamp of(const QString &path);
+    bool exists() const { return size >= 0; }
+    bool operator==(const FileStamp &) const = default;
+};
 
 // The PDF a document came from, as an open file handle rather than bytes in
 // RAM. Held open, it pins that exact file even after a save replaces the
@@ -54,6 +64,10 @@ struct Loaded {
     QList<PageData> pages;
     bool omanote = false;      // Carried Omanote stroke data.
     QString origin = "external";
+    // Earlier ink that no longer matches its stroke data (another program
+    // edited the pages) and so became ordinary page content.
+    bool keptInk = false;
+    FileStamp stamp;           // The file as it was read.
 };
 
 bool load(const QString &path, Loaded &out, QString &error);
@@ -61,8 +75,9 @@ bool load(const QString &path, Loaded &out, QString &error);
 // Builds the PDF (pages in order, ink on top, metadata embedded) and writes
 // it straight into a temporary file beside the target, then renames it into
 // place: atomic, one write of the file, no in-memory copy.
+// `written` receives the finished file's stamp.
 bool save(const SourcePtr &source, const QList<PageData> &pages, const QString &origin, const QString &path,
-          QString &error);
+          QString &error, FileStamp *written = nullptr);
 
 // Reads the raw stroke JSON from a PDF, for tests and tooling.
 QByteArray metadata(const QByteArray &pdf);

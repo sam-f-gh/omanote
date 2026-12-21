@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QSettings>
+#include <optional>
 
 #include "document.h"
 #include "filepicker.h"
@@ -31,7 +32,7 @@ public:
     bool hasDocument() const { return m_doc; }
     QString title() const;
     QString error() const { return m_error; }
-    bool busy() const { return m_busy; }
+    bool busy() const { return m_picking || m_loading || m_saving; }
 
     int tool() const { return m_tool; }
     void setTool(int tool);
@@ -53,6 +54,12 @@ public:
     Q_INVOKABLE void saveAs();
     bool saveTo(const QString &path);
     Q_INVOKABLE void closeDocument();
+    // Answers to replaceAsked(): show the loaded file, or keep the document.
+    Q_INVOKABLE void acceptOpen();
+    Q_INVOKABLE void cancelOpen();
+    // Answers to overwriteAsked().
+    Q_INVOKABLE void acceptOverwrite();
+    Q_INVOKABLE void cancelOverwrite();
 
     static const QList<double> &penWidths();
     static const QList<double> &highlightWidths();
@@ -66,24 +73,44 @@ signals:
     void status(const QString &message);
     void saved();
     void saveCancelled();
+    // A file finished loading, but the open document gained ink meanwhile.
+    void replaceAsked();
+    // Saving would replace a file nobody agreed to replace: one another
+    // program changed since it was opened (changed), or one the save dialog
+    // didn't ask about.
+    void overwriteAsked(const QString &name, bool changed);
 
 private:
     void setDocument(Document *doc);
     void setError(const QString &message);
     void reportError(const QString &message);
     void cancelAwaitingSave();
-    void setBusy(bool busy);
+    void updateBusy();
+    void load(const QString &path);
+    void cancelLoad();
+    void rememberDocument();
+    void show(const QString &path, const PdfStore::Loaded &loaded);
+    void askOverwrite(const QString &path, bool changed);
     void store();
 
     FilePicker *m_picker;
     QPointer<Document> m_doc;
     QString m_error;
-    bool m_busy = false;
+    bool m_picking = false, m_loading = false, m_saving = false;
+    bool m_wasBusy = false; // As last announced.
     bool m_awaitingSave = false;
-    bool m_saving = false;
-    QString m_savePath;   // Where the running save writes.
-    QString m_queuedSave; // A save asked for while one ran.
+    QPointer<Document> m_saveAsDoc; // What the Save As dialog was opened for.
+    struct Save { QPointer<Document> doc; QString path; };
+    Save m_running;                 // The save on the worker.
+    std::optional<Save> m_queued;   // One asked for while it ran.
+    std::optional<Save> m_unconfirmed; // Waiting for overwriteAsked()'s answer.
     int m_openTicket = 0;
+    // The document an open was asked over, as it was then: the user already
+    // agreed to let go of that much, but not of ink added since.
+    QPointer<Document> m_replacing;
+    quint64 m_replacingVersion = 0;
+    struct Opened { QString path; PdfStore::Loaded loaded; };
+    std::optional<Opened> m_opened; // Waiting for replaceAsked()'s answer.
     QSettings m_settings;
     int m_tool = 0;
     QString m_penColor = "#18181c";

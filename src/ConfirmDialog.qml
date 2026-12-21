@@ -2,7 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// A small modal question with up to three answers.
+// A small modal question with up to three answers. Every opening ends in
+// exactly one of accepted, discarded or cancelled (Cancel, Esc, click outside).
 Popup {
     id: dialog
     property string title
@@ -12,6 +13,11 @@ Popup {
     property bool destructive: false
     signal accepted()
     signal discarded()
+    signal cancelled()
+
+    property bool answered: false
+    onAboutToShow: answered = false
+    onAboutToHide: if (!answered) cancelled()
 
     anchors.centerIn: Overlay.overlay
     modal: true
@@ -25,6 +31,7 @@ Popup {
         spacing: 10
         Label {
             text: dialog.title
+            textFormat: Text.PlainText // It can hold a file name.
             color: theme.foreground
             font.pixelSize: 17
             font.weight: Font.DemiBold
@@ -33,6 +40,7 @@ Popup {
         }
         Label {
             text: dialog.message
+            textFormat: Text.PlainText
             color: theme.muted
             font.pixelSize: 13
             wrapMode: Text.WordWrap
@@ -47,12 +55,12 @@ Popup {
                 text: dialog.acceptText
                 primary: true
                 destructive: dialog.destructive
-                onClicked: { dialog.close(); dialog.accepted() }
+                onClicked: { dialog.answered = true; dialog.close(); dialog.accepted() }
             }
             TextButton {
                 visible: dialog.discardText.length > 0
                 text: dialog.discardText
-                onClicked: { dialog.close(); dialog.discarded() }
+                onClicked: { dialog.answered = true; dialog.close(); dialog.discarded() }
             }
             TextButton {
                 text: qsTr("Cancel")

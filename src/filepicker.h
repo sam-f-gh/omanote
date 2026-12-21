@@ -16,7 +16,8 @@ public:
 
 signals:
     void opened(const QString &path);
-    void saved(const QString &path);
+    // `replaces`: the path is a file the dialog didn't ask about replacing.
+    void saved(const QString &path, bool replaces = false);
     void cancelled();
     void failed(const QString &message);
 };

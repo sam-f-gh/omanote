@@ -96,6 +96,7 @@ Item {
             Layout.maximumWidth: start.width - 48
             visible: backend.error.length > 0
             text: backend.error
+            textFormat: Text.PlainText // It quotes file names and paths.
             color: theme.dark ? "#ff8a80" : "#b3261e"
             wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter

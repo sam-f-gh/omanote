@@ -20,7 +20,8 @@ ApplicationWindow {
 
     property bool quitting: false
     property var afterSave: null
-    readonly property bool modalOpen: help.opened || unsaved.opened || clearConfirm.opened
+    readonly property bool modalOpen: help.opened || unsaved.opened || clearConfirm.opened || overwrite.opened
+    readonly property bool asking: unsaved.opened || overwrite.opened
     readonly property bool canvasKeys: backend.hasDocument && !modalOpen
     readonly property var view: workspace.item ? workspace.item.view : null
 
@@ -55,13 +56,26 @@ ApplicationWindow {
         function onSaved() {
             const next = win.afterSave
             win.afterSave = null
-            if (next) next()
+            // Ask again if ink was added while it saved.
+            if (next) win.guarded(next)
         }
-        function onSaveCancelled() { win.afterSave = null }
+        function onSaveCancelled() { win.afterSave = null; backend.cancelOpen() }
+        function onReplaceAsked() {
+            // Already closing or replacing the document: that comes first.
+            if (win.asking || win.afterSave)
+                backend.cancelOpen()
+            else
+                win.guarded(() => backend.acceptOpen())
+        }
+        function onOverwriteAsked(name, changed) {
+            overwrite.name = name
+            overwrite.changed = changed
+            overwrite.open()
+        }
     }
 
-    Shortcut { sequences: ["?", "Shift+?"]; context: Qt.ApplicationShortcut; enabled: !unsaved.opened; onActivated: help.opened ? help.close() : help.open() }
-    Shortcut { sequences: ["Q", "Ctrl+Q"]; context: Qt.ApplicationShortcut; enabled: !unsaved.opened; onActivated: win.quit() }
+    Shortcut { sequences: ["?", "Shift+?"]; context: Qt.ApplicationShortcut; enabled: !win.asking; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut { sequences: ["Q", "Ctrl+Q"]; context: Qt.ApplicationShortcut; enabled: !win.asking; onActivated: win.quit() }
     Shortcut { sequence: "Ctrl+N"; context: Qt.ApplicationShortcut; enabled: !win.modalOpen; onActivated: win.guarded(() => backend.newNote()) }
     Shortcut { sequence: "Ctrl+O"; context: Qt.ApplicationShortcut; enabled: !win.modalOpen; onActivated: win.guarded(() => backend.openDialog()) }
     Shortcut { sequence: "Esc"; context: Qt.ApplicationShortcut; enabled: backend.hasDocument && !win.modalOpen; onActivated: win.guarded(() => backend.closeDocument()) }
@@ -126,6 +140,25 @@ ApplicationWindow {
             pending = null
             if (next) next()
         }
+        onCancelled: {
+            pending = null
+            backend.cancelOpen()
+        }
+    }
+
+    ConfirmDialog {
+        id: overwrite
+        property string name
+        property bool changed: false
+        title: changed ? qsTr("“%1” changed on disk").arg(name) : qsTr("Replace “%1”?").arg(name)
+        message: changed ? qsTr("Another program changed this file since you opened it. Overwriting it loses those changes.")
+                         : qsTr("A file with this name already exists.")
+        acceptText: changed ? qsTr("Overwrite") : qsTr("Replace")
+        discardText: qsTr("Save As")
+        destructive: true
+        onAccepted: backend.acceptOverwrite()
+        onDiscarded: backend.saveAs()
+        onCancelled: backend.cancelOverwrite()
     }
 
     ConfirmDialog {

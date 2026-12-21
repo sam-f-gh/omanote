@@ -9,6 +9,7 @@
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickItem>
+#include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <poppler-qt6.h>
@@ -20,7 +21,9 @@
 #include "document.h"
 #include "filepicker.h"
 #include "ink.h"
+#include "noteview.h"
 #include "pdfstore.h"
+#include "portalfilepicker.h"
 #include "theme.h"
 #include "tilerenderer.h"
 #include "translator.h"
@@ -86,9 +89,61 @@ void write(const QString &path, const QByteArray &contents) {
 class FakePicker : public FilePicker {
 public:
     QString path;
-    void openPdf() override { emit cancelled(); }
-    void savePdf(const QString &) override { emit saved(path); }
+    bool waits = false; // Leaves the dialog "open"; the test answers.
+    void openPdf() override { if (!waits) emit cancelled(); }
+    void savePdf(const QString &) override { if (!waits) emit saved(path); }
 };
+
+// Three pages with a line each, at y = 300, 400 and 500, saved by Omanote.
+QString annotatedPdf(const QString &dir) {
+    const QString src = dir + "/three.pdf", out = dir + "/annotated.pdf";
+    {
+        QPdfWriter writer(src);
+        writer.setPageSize(QPageSize(QPageSize::A4));
+        writer.setResolution(72);
+        QPainter p(&writer);
+        for (int i = 0; i < 3; ++i) {
+            if (i) writer.newPage();
+            p.drawText(QPointF(72, 100), QString("Page %1").arg(i + 1));
+        }
+    }
+    QString error;
+    std::unique_ptr<Document> doc(Document::open(src, &error));
+    for (int i = 0; i < 3; ++i)
+        doc->addStroke(doc->page(i), line({72, 300.0 + i * 100}, {400, 300.0 + i * 100}));
+    return doc->save(out, &error) ? out : QString();
+}
+
+// Rewrites a PDF the way another program would: `keep` pages in that order,
+// with `edit` applied to the whole file.
+void rewrite(const QString &from, const QString &to, const QList<int> &keep,
+             const std::function<void(QPDF &)> &edit = {}) {
+    const QByteArray in = from.toLocal8Bit(), out = to.toLocal8Bit();
+    QPDF q;
+    q.processFile(in.constData());
+    QPDFPageDocumentHelper helper(q);
+    auto pages = helper.getAllPages();
+    for (auto &page : pages)
+        helper.removePage(page);
+    for (int i : keep)
+        helper.addPage(pages[size_t(i)], false);
+    if (edit)
+        edit(q);
+    QPDFWriter w(q, out.constData());
+    w.write();
+}
+
+// Files from before 0.1.4: ink forms carry no key to their stroke data.
+void dropKeys(QPDF &q) {
+    for (auto &page : QPDFPageDocumentHelper(q).getAllPages()) {
+        auto xobjects = page.getObjectHandle().getKey("/Resources").getKey("/XObject");
+        for (const auto &key : xobjects.getKeys())
+            if (xobjects.getKey(key).getDict().hasKey("/Omanote"))
+                xobjects.getKey(key).getDict().replaceKey("/Omanote", QPDFObjectHandle::newBool(true));
+    }
+}
+
+bool inkAt(const QString &path, int page, double y) { return pixel(path, page, {200, y}).value() < 120; }
 
 class OmanoteTests : public QObject {
     Q_OBJECT
@@ -407,7 +462,8 @@ private slots:
             QPDF q;
             q.processFile(plain.toLocal8Bit().constData());
             QPDFPageDocumentHelper(q).getAllPages()[0].getObjectHandle().replaceKey("/Rotate", QPDFObjectHandle::newInteger(90));
-            QPDFWriter w(q, (dir.path() + "/rot.pdf").toLocal8Bit().constData());
+            const QByteArray name = (dir.path() + "/rot.pdf").toLocal8Bit(); // Must outlive the writer.
+            QPDFWriter w(q, name.constData());
             w.write();
         }
         std::unique_ptr<Document> doc(Document::open(dir.path() + "/rot.pdf", &error));
@@ -492,7 +548,7 @@ private slots:
         doc->addStroke(doc->page(0), line({60, 60}, {90, 90})); // Drawn while saving.
         QString error;
         QVERIFY(Document::writeJob(job, dir.path() + "/a.pdf", &error));
-        doc->finishSave(job, dir.path() + "/a.pdf");
+        doc->finishSave(job, dir.path() + "/a.pdf", FileStamp::of(dir.path() + "/a.pdf"));
         QVERIFY(doc->dirty());
         QVERIFY(!doc->needsSaveAs());
         std::unique_ptr<Document> back(Document::open(dir.path() + "/a.pdf", &error));
@@ -509,7 +565,7 @@ private slots:
         QCOMPARE(job.leadingBlanks.size(), 1);
         doc->addStroke(doc->page(1), line({60, 60}, {90, 90})); // Drawn while saving.
         QVERIFY(Document::writeJob(job, path, nullptr));
-        doc->finishSave(job, path);
+        doc->finishSave(job, path, FileStamp::of(path));
         QCOMPARE(doc->pageCount(), 2); // The leading blank is gone...
         QVERIFY(doc->dirty());         // ...but the new stroke isn't in the file.
     }
@@ -524,7 +580,7 @@ private slots:
         SaveJob job = full->prepareSave();
         full->addStroke(full->page(0), line({60, 60}, {90, 90}));
         QVERIFY(Document::writeJob(job, path, nullptr));
-        full->finishSave(job, path);
+        full->finishSave(job, path, FileStamp::of(path));
         QVERIFY(full->dirty());
         // Undo then a different stroke: same index, different ink.
         std::unique_ptr<Document> doc(Document::createNote());
@@ -533,12 +589,12 @@ private slots:
         doc->undo();
         doc->addStroke(doc->page(0), line({60, 60}, {90, 90}));
         QVERIFY(Document::writeJob(job, path, nullptr));
-        doc->finishSave(job, path);
+        doc->finishSave(job, path, FileStamp::of(path));
         QVERIFY(doc->dirty());
         // Nothing done meanwhile: clean.
         job = doc->prepareSave();
         QVERIFY(Document::writeJob(job, path, nullptr));
-        doc->finishSave(job, path);
+        doc->finishSave(job, path, FileStamp::of(path));
         QVERIFY(!doc->dirty());
     }
 
@@ -566,6 +622,344 @@ private slots:
         QCOMPARE(back->page(0)->strokes.size(), 2);
         QTest::qWait(50);
         QCOMPARE(saved.size(), 1);
+    }
+
+    // --- Files other programs touched --------------------------------------
+    void inkFollowsPagesMovedElsewhere_data() {
+        QTest::addColumn<bool>("keyed");
+        QTest::newRow("keyed") << true;
+        QTest::newRow("before 0.1.4") << false;
+    }
+    void inkFollowsPagesMovedElsewhere() {
+        QFETCH(bool, keyed);
+        QTemporaryDir dir;
+        const QString in = annotatedPdf(dir.path()), out = dir.path() + "/moved.pdf";
+        // Page 2 deleted, the others swapped.
+        rewrite(in, out, {2, 0}, keyed ? std::function<void(QPDF &)>() : dropKeys);
+        PdfStore::Loaded loaded;
+        QString error;
+        QVERIFY2(PdfStore::load(out, loaded, error), qPrintable(error));
+        QVERIFY(!loaded.keptInk);
+        QCOMPARE(loaded.pages.size(), 2);
+        QCOMPARE(loaded.pages[0].strokes.size(), 1);
+        QCOMPARE(loaded.pages[1].strokes.size(), 1);
+        QVERIFY(qAbs(loaded.pages[0].strokes[0]->samples[0].y - 500) < 0.1);
+        QVERIFY(qAbs(loaded.pages[1].strokes[0]->samples[0].y - 300) < 0.1);
+        // Saved again: ink still there, and the deleted page's strokes gone.
+        QVERIFY(PdfStore::save(loaded.source, loaded.pages, loaded.origin, out, error));
+        QVERIFY(inkAt(out, 0, 500));
+        QVERIFY(inkAt(out, 1, 300));
+        QFile f(out);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(PdfStore::metadata(f.readAll())).object().value("pages").toArray().size(), 2);
+    }
+
+    void untouchedOldFilesStayEditable() {
+        QTemporaryDir dir;
+        const QString in = annotatedPdf(dir.path()), out = dir.path() + "/old.pdf";
+        rewrite(in, out, {0, 1, 2}, dropKeys);
+        PdfStore::Loaded loaded;
+        QString error;
+        QVERIFY(PdfStore::load(out, loaded, error));
+        QVERIFY(!loaded.keptInk);
+        for (const auto &page : loaded.pages)
+            QCOMPARE(page.strokes.size(), 1);
+    }
+
+    // Ink whose strokes are lost must stay visible, and survive later saves.
+    void inkWithoutStrokesBecomesContent_data() {
+        QTest::addColumn<bool>("newerFormat");
+        QTest::newRow("merged into another PDF") << false;
+        QTest::newRow("newer format") << true;
+    }
+    void inkWithoutStrokesBecomesContent() {
+        QFETCH(bool, newerFormat);
+        QTemporaryDir dir;
+        const QString in = annotatedPdf(dir.path()), out = dir.path() + "/foreign.pdf";
+        rewrite(in, out, {0, 1, 2}, [&](QPDF &q) {
+            auto root = q.getRoot();
+            if (newerFormat) {
+                root.getKey("/PieceInfo").getKey("/Omanote")
+                    .replaceKey("/Private", q.newStream(R"({"format":"omanote","version":99,"pages":[]})"));
+            } else {
+                root.removeKey("/PieceInfo");
+                root.removeKey("/OCProperties");
+            }
+        });
+        QString error;
+        // Two rounds: new ink on top must replace neither the old ink nor,
+        // on the second save, itself.
+        for (int round = 1; round <= 2; ++round) {
+            PdfStore::Loaded loaded;
+            QVERIFY2(PdfStore::load(out, loaded, error), qPrintable(error));
+            QCOMPARE(loaded.keptInk, round == 1);
+            QCOMPARE(loaded.pages[0].strokes.size(), round - 1);
+            auto shown = Poppler::Document::load(loaded.source->path());
+            TileRenderer::hideInk(*shown);
+            QVERIFY(shown->page(0)->renderToImage(72, 72).pixelColor(200, 300).value() < 120);
+            loaded.pages[0].strokes.append(line({72, 600.0 + round * 50}, {400, 600.0 + round * 50}));
+            QVERIFY(PdfStore::save(loaded.source, loaded.pages, loaded.origin, out, error));
+            for (int i = 0; i < 3; ++i)
+                QVERIFY(inkAt(out, i, 300 + i * 100));
+            QVERIFY(inkAt(out, 0, 650));
+            QCOMPARE(inkAt(out, 0, 700), round == 2);
+        }
+    }
+
+    void missingTemporaryFolderFailsTheOpen() {
+        QTemporaryDir dir;
+        const QString in = annotatedPdf(dir.path()), out = dir.path() + "/broken.pdf";
+        rewrite(in, out, {0, 1, 2}, [](QPDF &q) { q.getRoot().getKey("/OCProperties").getKey("/D").removeKey("/Order"); });
+        const QByteArray old = qgetenv("TMPDIR");
+        const auto restore = qScopeGuard([&] { old.isNull() ? qunsetenv("TMPDIR") : qputenv("TMPDIR", old); });
+        PdfStore::Loaded loaded;
+        QString error;
+        qputenv("TMPDIR", "/nonexistent");
+        QVERIFY(!PdfStore::load(out, loaded, error)); // Never as blank pages.
+        QVERIFY(!error.isEmpty());
+    }
+
+    void oversizedStrokeDataIsRefused() {
+        QTemporaryDir dir;
+        const QString in = annotatedPdf(dir.path()), out = dir.path() + "/bomb.pdf";
+        rewrite(in, out, {0, 1, 2}, [](QPDF &q) {
+            q.getRoot().getKey("/PieceInfo").getKey("/Omanote")
+                .replaceKey("/Private", q.newStream(std::string(300 << 20, ' ')));
+        });
+        QVERIFY(QFileInfo(out).size() < 2 << 20);
+        PdfStore::Loaded loaded;
+        QString error;
+        QVERIFY(PdfStore::load(out, loaded, error));
+        QVERIFY(loaded.keptInk);
+    }
+
+    void pagesGoneFromTheOriginalAreNotBlanked() {
+        QTemporaryDir dir;
+        const QString path = annotatedPdf(dir.path()), shorter = dir.path() + "/short.pdf";
+        rewrite(path, shorter, {0});
+        QString error;
+        std::unique_ptr<Document> doc(Document::open(dir.path() + "/three.pdf", &error));
+        doc->addStroke(doc->page(2), line({72, 700}, {400, 700}));
+        QFile from(shorter), to(dir.path() + "/three.pdf");
+        QVERIFY(from.open(QIODevice::ReadOnly) && to.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        to.write(from.readAll());
+        to.close();
+        QVERIFY(doc->changedOnDisk());
+        const QString out = dir.path() + "/out.pdf";
+        QVERIFY2(doc->save(out, &error), qPrintable(error));
+        QCOMPARE(popplerPages(out), 2); // The page left, and one for the ink.
+        QVERIFY(inkAt(out, 1, 700));
+    }
+
+    // --- Saving and opening ------------------------------------------------
+    void saveWithoutChangesWritesNothing() {
+        QTemporaryDir dir;
+        FakePicker picker;
+        Backend backend(&picker);
+        const QString path = externalPdf(dir.path());
+        backend.openFile(path);
+        QTRY_VERIFY(backend.hasDocument());
+        auto bytes = [&] { QFile f(path); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); };
+        const QByteArray original = bytes();
+        QSignalSpy saved(&backend, &Backend::saved);
+        backend.save();
+        QCOMPARE(saved.size(), 1); // Whatever waits on the save goes ahead.
+        QVERIFY(!backend.busy());
+        QCOMPARE(bytes(), original);
+
+        Document *doc = backend.document();
+        doc->addStroke(doc->page(0), line({10, 10}, {90, 90}));
+        backend.save();
+        QTRY_COMPARE(saved.size(), 2);
+        const QByteArray once = bytes();
+        QVERIFY(once != original);
+        backend.save();
+        QCOMPARE(saved.size(), 3);
+        QVERIFY(!backend.busy());
+        QCOMPARE(bytes(), once);
+
+        doc->undo(); // Differs from the file again.
+        backend.save();
+        QVERIFY(backend.busy());
+        QTRY_COMPARE(saved.size(), 4);
+        // A deleted file is written again even without changes.
+        QVERIFY(QFile::remove(path));
+        backend.save();
+        QTRY_COMPARE(saved.size(), 5);
+        QVERIFY(QFile::exists(path));
+    }
+
+    void saveAsksBeforeOverwritingOtherChanges() {
+        QTemporaryDir dir;
+        FakePicker picker;
+        Backend backend(&picker);
+        const QString path = externalPdf(dir.path());
+        backend.openFile(path);
+        QTRY_VERIFY(backend.hasDocument());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::Append));
+        f.write("\n% someone else\n");
+        f.close();
+        const qint64 size = QFileInfo(path).size();
+        backend.document()->addStroke(backend.document()->page(0), line({10, 10}, {90, 90}));
+        QSignalSpy asked(&backend, &Backend::overwriteAsked), saved(&backend, &Backend::saved),
+            cancelled(&backend, &Backend::saveCancelled);
+        backend.save();
+        QCOMPARE(asked.size(), 1);
+        QCOMPARE(asked[0][1].toBool(), true);
+        backend.cancelOverwrite();
+        QCOMPARE(cancelled.size(), 1);
+        QCOMPARE(QFileInfo(path).size(), size);
+        backend.save();
+        backend.acceptOverwrite();
+        QTRY_COMPARE(saved.size(), 1);
+        // Our own save is not someone else's change.
+        backend.document()->addStroke(backend.document()->page(0), line({10, 90}, {90, 10}));
+        backend.save();
+        QTRY_COMPARE(saved.size(), 2);
+        QCOMPARE(asked.size(), 2);
+    }
+
+    void saveAsAsksWhenTheExtensionMeetsAFile() {
+        QTemporaryDir dir;
+        const QString path = externalPdf(dir.path()), typed = dir.path() + "/external";
+        QCOMPARE(PortalFilePicker::saveTarget(typed), std::make_pair(path, true));
+        QCOMPARE(PortalFilePicker::saveTarget(path), std::make_pair(path, false)); // The dialog asked.
+        QCOMPARE(PortalFilePicker::saveTarget(dir.path() + "/new"), std::make_pair(dir.path() + "/new.pdf", false));
+
+        FakePicker picker;
+        picker.waits = true;
+        Backend backend(&picker);
+        backend.newNote();
+        QSignalSpy asked(&backend, &Backend::overwriteAsked), saved(&backend, &Backend::saved);
+        backend.saveAs();
+        emit picker.saved(path, true);
+        QCOMPARE(asked.size(), 1);
+        QVERIFY(!backend.busy());
+        backend.acceptOverwrite();
+        QTRY_COMPARE(saved.size(), 1);
+    }
+
+    void openingAsksAboutInkAddedMeanwhile() {
+        QTemporaryDir dir;
+        FakePicker picker;
+        picker.waits = true;
+        const QString path = externalPdf(dir.path());
+        Backend backend(&picker);
+        backend.newNote();
+        QPointer<Document> note = backend.document();
+        note->addStroke(note->page(0), line({10, 10}, {90, 90}));
+        QSignalSpy asked(&backend, &Backend::replaceAsked);
+
+        backend.openDialog(); // The user agreed to discard what's there so far,
+        note->addStroke(note->page(0), line({10, 90}, {90, 10})); // but not this.
+        emit picker.opened(path);
+        QTRY_COMPARE(asked.size(), 1);
+        QCOMPARE(backend.document(), note.data());
+        backend.cancelOpen();
+        backend.acceptOpen(); // Nothing left to accept.
+        QCOMPARE(backend.document(), note.data());
+
+        backend.openDialog();
+        emit picker.opened(path);
+        QTRY_COMPARE(backend.title(), QString("external.pdf"));
+        QCOMPARE(asked.size(), 1);
+    }
+
+    void newNoteDropsARunningLoad() {
+        QTemporaryDir dir;
+        FakePicker picker;
+        Backend backend(&picker);
+        backend.openFile(externalPdf(dir.path()));
+        backend.newNote();
+        QVERIFY(!backend.busy());
+        QTest::qWait(300);
+        QCOMPARE(backend.title(), QString("Untitled Note"));
+    }
+
+    void saveBehindAnotherDocumentsSave() {
+        // A closes while still saving; B's save must write B, and only then
+        // report saved.
+        QTemporaryDir dir;
+        FakePicker picker;
+        picker.path = dir.path() + "/b.pdf";
+        Backend backend(&picker);
+        backend.openFile(externalPdf(dir.path()));
+        QTRY_VERIFY(backend.hasDocument());
+        backend.document()->addStroke(backend.document()->page(0), line({10, 10}, {90, 90}));
+        QSignalSpy saved(&backend, &Backend::saved);
+        backend.save();
+        backend.newNote();
+        Document *b = backend.document();
+        b->addStroke(b->page(0), line({10, 10}, {90, 90}));
+        backend.save();
+        QTRY_COMPARE(saved.size(), 1);
+        QVERIFY(QFile::exists(picker.path));
+        QVERIFY(!b->dirty());
+        QVERIFY(!backend.busy());
+    }
+
+    // --- Gestures ----------------------------------------------------------
+    void interruptedEraseCanBeUndone() {
+        QTemporaryDir dir;
+        std::unique_ptr<Document> doc(Document::createNote());
+        auto stroke = line({10, 10}, {90, 90});
+        doc->addStroke(doc->page(0), stroke);
+        QString error;
+        QVERIFY(doc->save(dir.path() + "/a.pdf", &error));
+        QSignalSpy history(doc.get(), &Document::historyChanged);
+        doc->beginErase();
+        doc->eraseLive(doc->page(0), stroke);
+        QVERIFY(doc->dirty()); // Already, not only once the pen lifts.
+        QCOMPARE(history.size(), 1);
+        doc->beginErase(); // The first gesture never ended.
+        doc->endErase();
+        QVERIFY(doc->dirty());
+        doc->undo();
+        QCOMPARE(doc->page(0)->strokes.size(), 1);
+        QVERIFY(!doc->dirty());
+    }
+
+    void savingKeepsThePageBeingWrittenOn() {
+        QTemporaryDir dir;
+        std::unique_ptr<Document> doc(Document::createNote());
+        doc->insertPage(1);
+        doc->addStroke(doc->page(1), line({10, 10}, {90, 90}));
+        const PagePtr first = doc->page(0);
+        doc->setWritingOn(first);
+        QString error;
+        QVERIFY(doc->save(dir.path() + "/a.pdf", &error));
+        QVERIFY(doc->indexOf(first) == 0);
+        doc->setWritingOn(nullptr);
+        doc->addStroke(first, line({10, 10}, {90, 90}));
+        QVERIFY(doc->dirty());
+    }
+
+    void mouseStrokesSurviveOtherInput() {
+        QQuickWindow window;
+        window.resize(900, 900);
+        std::unique_ptr<Document> doc(Document::createNote());
+        NoteView view(window.contentItem());
+        view.setSize({900, 900});
+        view.setDocument(doc.get());
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        view.addPage();
+        const PagePtr added = doc->page(1);
+        QTest::mousePress(&window, Qt::LeftButton, {}, {400, 300});
+        QTest::mouseMove(&window, {430, 310});
+        doc->undo(); // Would take away the page under the pen.
+        QTest::mousePress(&window, Qt::MiddleButton, {}, {430, 310});
+        QTest::mouseRelease(&window, Qt::MiddleButton, {}, {430, 310});
+        QCOMPARE(added->strokes.size(), 0); // Still drawing.
+        QTest::mouseMove(&window, {460, 330});
+        QTest::mouseRelease(&window, Qt::LeftButton, {}, {460, 330});
+        QCOMPARE(added->strokes.size(), 1);
+        QVERIFY(doc->indexOf(added) >= 0);
+        doc->undo();
+        QCOMPARE(added->strokes.size(), 0);
+        doc->undo();
+        QCOMPARE(doc->indexOf(added), -1);
     }
 
     void savingDoesNotPinOutlines() {

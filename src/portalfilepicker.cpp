@@ -8,6 +8,7 @@
 #include <QDBusObjectPath>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QFileInfo>
 #include <QRandomGenerator>
 #include <QStandardPaths>
@@ -49,7 +50,20 @@ void registerTypes() {
 QByteArray folderBytes(const QString &path) { return QFile::encodeName(path) + '\0'; }
 }
 
-PortalFilePicker::PortalFilePicker(QObject *parent) : FilePicker(parent) { registerTypes(); }
+PortalFilePicker::PortalFilePicker(QObject *parent) : FilePicker(parent) {
+    registerTypes();
+    // A portal that dies with a dialog open never answers; without this the
+    // app would wait, and refuse to save, forever.
+    auto *watcher = new QDBusServiceWatcher("org.freedesktop.portal.Desktop", QDBusConnection::sessionBus(),
+                                            QDBusServiceWatcher::WatchForUnregistration, this);
+    connect(watcher, &QDBusServiceWatcher::serviceUnregistered, this, [this] {
+        if (m_action == Action::None)
+            return;
+        subscribeResponse(false);
+        m_action = Action::None;
+        emit failed(tr("The file dialog closed unexpectedly"));
+    });
+}
 
 void PortalFilePicker::openPdf() {
     const QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
@@ -105,6 +119,8 @@ void PortalFilePicker::request(const QString &method, const QString &title, QVar
     connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
         QDBusPendingReply<QDBusObjectPath> reply = *w;
         w->deleteLater();
+        if (m_action == Action::None)
+            return; // Already answered, or the portal went away.
         if (reply.isError()) {
             subscribeResponse(false);
             m_action = Action::None;
@@ -121,6 +137,13 @@ void PortalFilePicker::request(const QString &method, const QString &title, QVar
     });
 }
 
+std::pair<QString, bool> PortalFilePicker::saveTarget(const QString &typed) {
+    if (typed.endsWith(".pdf", Qt::CaseInsensitive))
+        return {typed, false};
+    const QString path = typed + ".pdf";
+    return {path, QFileInfo::exists(path)};
+}
+
 void PortalFilePicker::handleResponse(uint response, const QVariantMap &results) {
     subscribeResponse(false);
     const Action action = m_action;
@@ -130,11 +153,14 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
         emit cancelled();
         return;
     }
-    QString path = QUrl(uris.first()).toLocalFile();
+    const QString path = QUrl(uris.first()).toLocalFile();
+    if (path.isEmpty()) {
+        emit failed(tr("Only files on this computer can be used"));
+        return;
+    }
     if (action == Action::Save) {
-        if (!path.endsWith(".pdf", Qt::CaseInsensitive))
-            path += ".pdf";
-        emit saved(path);
+        const auto [target, replaces] = saveTarget(path);
+        emit saved(target, replaces);
     } else {
         emit opened(path);
     }
